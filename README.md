@@ -23,13 +23,13 @@ import { Client } from "@infinihash/kyt"; // `KYT` is an identical alias
 const client = new Client({ apiKey: process.env.INFINIHASH_KYT_KEY });
 
 const r = await client.screen.address(
-  "0x722122dF12D4e14e13Ac3b6895a86e84145b6967",
+  "0x098B716B8Aaf21512996dC57EB0615e2383E2f96",
   "ethereum"
 );
 console.log(r.risk_score, r.risk_level);
 
 const c = await client.cases.create({
-  address: "0x722122dF12D4e14e13Ac3b6895a86e84145b6967",
+  address: "0x098B716B8Aaf21512996dC57EB0615e2383E2f96",
   notes: "From SDK walkthrough",
 });
 

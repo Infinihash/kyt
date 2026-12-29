@@ -1,6 +1,6 @@
 /**
  * @infinihash/kyt — TypeScript / JavaScript SDK for the Infinihash KYT API
- * Version: 0.2.2
+ * Version: 0.2.3
  *
  * Works in Node.js 18+, Bun, Deno, and any modern browser (fetch required).
  *
@@ -12,7 +12,7 @@
  *
  *   // Screen a wallet
  *   const result = await client.screen.address(
- *     "0x722122dF12D4e14e13Ac3b6895a86e84145b6967",
+ *     "0x098B716B8Aaf21512996dC57EB0615e2383E2f96",
  *     "ethereum"
  *   );
  *   console.log(result.risk_score, result.risk_level);
@@ -75,14 +75,18 @@ export type Chain =
   | "bitcoin"
   | "tron"
   | "solana"
+  | "base"
   | "polygon"
-  | "bnb"
+  | "bsc"
   | "arbitrum"
+  | "optimism"
   | "avalanche"
   | string;
 
 export type RiskLevel = "low" | "medium" | "high" | "critical";
-export type ScreeningStatus = "pending" | "complete" | "error";
+export type ScreeningStatus = "queued" | "processing" | "complete" | "failed";
+/** "clean" is the only verdict that means nothing was found and nothing was missed. */
+export type Verdict = "clean" | "flagged" | "indeterminate" | "incomplete";
 export type SarStage = "none" | "in_progress" | "filed";
 
 export interface RiskFlag {
@@ -101,7 +105,17 @@ export interface ScreenResult {
   risk_level: RiskLevel | null;
   action: string | null;
   entity_name: string | null;
-  flags?: { events?: RiskFlag[] };
+  /** Signal names, for example "direct_sanctions_match". */
+  flags?: string[] | null;
+  verdict?: Verdict | null;
+  screening_incomplete?: boolean | null;
+  /** Transactions only: every party that was checked. */
+  transaction?: {
+    parties_checked: number;
+    parties_total: number;
+    parties: Array<{ address: string; role: string; risk_score: number | null; risk_level: RiskLevel | null }>;
+  } | null;
+  failure_reason?: string | null;
   narrative?: string | null;
   created_at: string;
   completed_at: string | null;
@@ -196,16 +210,19 @@ export interface WalletReport {
 }
 
 export interface BulkJob {
-  job_id: string;
-  poll_url: string;
-  submitted_at: string;
+  submitted: number;
+  screenings: Array<{ address: string; chain: Chain; id: string }>;
+  /** Addresses that cannot be screened. They get no screening. */
+  rejected: Array<{ index: number; address: string; reason: string }>;
 }
 
-export interface BulkStatus {
-  job_id: string;
-  status: "queued" | "processing" | "complete" | "error";
-  total: number;
-  processed: number;
+export interface BulkStatusRow {
+  id: string;
+  address: string;
+  chain: Chain;
+  status: ScreeningStatus;
+  risk_score: number | null;
+  risk_level: RiskLevel | null;
   completed_at: string | null;
 }
 
@@ -297,7 +314,7 @@ export class KYT {
           "X-API-Key": this.apiKey,
           "Content-Type": "application/json",
           Accept: "application/json",
-          "User-Agent": "infinihash-kyt-ts/0.2.2",
+          "User-Agent": "infinihash-kyt-ts/0.2.3",
         },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
@@ -305,10 +322,11 @@ export class KYT {
 
       if (!res.ok) {
         let bodyOut: unknown;
+        const raw = await res.text(); // a body can only be read once
         try {
-          bodyOut = await res.json();
+          bodyOut = JSON.parse(raw);
         } catch {
-          bodyOut = await res.text();
+          bodyOut = raw;
         }
         const msg =
           bodyOut &&
@@ -320,6 +338,7 @@ export class KYT {
       }
 
       if (res.status === 204 || res.status === 202) return undefined as unknown as T;
+      if (res.headers?.get?.("content-type")?.includes("text/csv")) return (await res.text()) as unknown as T;
       return (await res.json()) as T;
     } finally {
       clearTimeout(timer);
@@ -331,7 +350,7 @@ export class KYT {
   /**
    * Wallet and address screening.
    *
-   * Screenings are asynchronous — the initial call returns with status="pending".
+   * Screenings are asynchronous — the initial call returns with status="queued".
    * Poll `screen.get(id)` until status="complete" (typically < 2s for cached addresses).
    */
   screen = {
@@ -347,6 +366,26 @@ export class KYT {
         value: address,
         chain,
       }),
+
+    /** Screen a transaction: every party to it, not just the sender. */
+    transaction: (txHash: string, chain: Chain = "ethereum") =>
+      this.req<ScreenResult>("POST", "/api/v1/screen", {
+        type: "transaction",
+        value: txHash,
+        chain,
+      }),
+
+    /** Poll until final. Throws rather than return an unfinished screen. */
+    wait: async (screening: ScreenResult, timeoutMs = 60_000, intervalMs = 1_000): Promise<ScreenResult> => {
+      const deadline = Date.now() + timeoutMs;
+      let s = screening;
+      while (s.status === "queued" || s.status === "processing") {
+        if (Date.now() >= deadline) throw new Error(`screening ${s.id} still ${s.status}`);
+        await new Promise((r) => setTimeout(r, intervalMs));
+        s = await this.screen.get(s.id);
+      }
+      return s;
+    },
 
     /**
      * Fetch a screening by ID. Poll until status === "complete".
@@ -486,14 +525,14 @@ export class KYT {
      * Register a new webhook endpoint.
      *
      * @param url          HTTPS URL that will receive POST payloads.
-     * @param events       Event types to subscribe to (default: ["high_risk_screening"]).
+     * @param events       Event types to subscribe to (default: ["screening.high_risk"]).
      * @param description  Human label for the webhook.
      *
      * Returns the webhook object including `secret` (shown once — store securely).
      */
     create: (
       url: string,
-      events: string[] = ["high_risk_screening"],
+      events: string[] = ["screening.high_risk"],
       description = ""
     ) =>
       this.req<WebhookRecord>("POST", "/api/v1/webhooks", {
@@ -581,34 +620,22 @@ export class KYT {
   // ── Bulk ─────────────────────────────────────────────────────────────────
 
   /**
-   * Batch-screen multiple addresses in a single API call.
-   *
-   * Results are processed asynchronously. Poll `bulk.status()` until complete,
-   * then fetch results with `bulk.export(jobId)`.
+   * Screen up to 500 addresses in one call. Pass the ids from `screen()` to
+   * `status()` and `export()`, and check `rejected` for bad addresses.
    */
   bulk = {
-    /**
-     * Submit a batch screening job.
-     *
-     * @param addresses  Array of { address, chain } objects.
-     *                   Example: [{ address: "0xABC...", chain: "ethereum" }]
-     */
-    screen: (addresses: Array<{ address: string; chain: Chain }>) =>
-      this.req<BulkJob>("POST", "/api/v1/bulk", { addresses }),
+    /** `chain` is only needed to pick between EVM chains. */
+    screen: (addresses: Array<{ address: string; chain?: Chain }>) =>
+      this.req<BulkJob>("POST", "/api/v1/bulk", { items: addresses }),
 
-    /** Return the status of the most recent bulk job for your organisation. */
-    status: () => this.req<BulkStatus>("GET", "/api/v1/bulk/status"),
+    status: (ids: string[]) =>
+      this.req<BulkStatusRow[]>("GET", "/api/v1/bulk/status", undefined, { ids: ids.join(",") }),
 
-    /**
-     * Download results for a completed bulk job.
-     *
-     * @param jobId  UUID returned by bulk.screen().
-     */
-    export: (jobId: string) =>
-      this.req<{ results: ScreenResult[]; summary: Record<string, number> }>(
-        "GET",
-        `/api/v1/bulk/export/${jobId}`
-      ),
+    /** Completed results for these screening ids, as CSV text. */
+    export: (ids: string[]) => {
+      const jobId = "batch"; // only names the file; ids choose the rows
+      return this.req<string>("GET", `/api/v1/bulk/export/${jobId}`, undefined, { ids: ids.join(",") });
+    },
   };
 
   // ── Travel Rule ───────────────────────────────────────────────────────────
@@ -635,8 +662,8 @@ export class KYT {
       chain: Chain = "ethereum"
     ) =>
       this.req<TravelRuleCheck>("POST", "/api/v1/travel-rule/check", {
-        originator,
-        beneficiary,
+        originator_address: originator,
+        beneficiary_address: beneficiary,
         amount_usd: amountUsd,
         chain,
       }),
@@ -686,13 +713,17 @@ export class KYT {
 
   // ── Monitor (legacy) ──────────────────────────────────────────────────────
 
-  /**
-   * Simple monitoring subscriptions (legacy endpoint).
-   * Prefer the `webhooks` namespace for new integrations.
-   */
+  /** Watch a wallet and get alerted when its risk or activity changes. */
   monitor = {
-    register: (webhookUrl: string, events: string[] = ["high_risk_screening"]) =>
-      this.req("POST", "/api/v1/monitor", { webhook_url: webhookUrl, events }),
+    /** Alerts go to `webhookUrl` and to webhooks subscribed to "monitor.alert". */
+    register: (address: string, opts: { chain?: Chain; webhookUrl?: string; threshold?: number } = {}) =>
+      this.req("POST", "/api/v1/monitor", {
+        address,
+        chain: opts.chain ?? "ethereum",
+        threshold: opts.threshold ?? 50,
+        ...(opts.webhookUrl ? { webhook_url: opts.webhookUrl } : {}),
+      }),
+    list: () => this.req("GET", "/api/v1/monitors"),
     delete: (monitorId: string) =>
       this.req("DELETE", `/api/v1/monitor/${monitorId}`),
   };
