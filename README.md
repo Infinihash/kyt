@@ -45,7 +45,7 @@ SDK sends it in the `X-API-Key` header.
 ## Features
 
 - Wallet and transaction screening
-- AI-generated SAR narrative and FinCEN-structured export
+- SAR draft text and FinCEN-structured export
 - Case management with SAR escalation workflow
 - Webhook subscriptions
 - Bulk screening, Travel Rule checks, and intelligence-graph lookups
